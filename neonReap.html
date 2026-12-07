@@ -23,6 +23,8 @@
             box-shadow: 0 0 20px #0f04;
             background: #000;
             cursor: crosshair;
+            max-width: calc(100vw - 24px);
+            max-height: calc(100vh - 24px);
         }
 
         #ui {
@@ -138,6 +140,83 @@
             font-size: 15px;
             margin: 15px 0 25px 0;
         }
+
+        /* --- Settings Menu --- */
+        #settingsBtn {
+            position: absolute;
+            top: 20px;
+            left: 20px;
+            z-index: 120;
+            background: transparent;
+            border: 2px solid #0f0;
+            color: #0f0;
+            padding: 8px 14px;
+            font-size: 14px;
+            font-family: inherit;
+            cursor: pointer;
+            box-shadow: 0 0 10px #0f04;
+        }
+
+        #settingsBtn:hover {
+            background: #0f0;
+            color: #000;
+        }
+
+        #settingsOverlay {
+            position: absolute;
+            top: 50%;
+            left: 50%;
+            transform: translate(-50%, -50%);
+            text-align: center;
+            background: rgba(5, 15, 5, 0.97);
+            padding: 40px 50px;
+            border: 4px solid #0f0;
+            box-shadow: 0 0 30px rgba(0, 255, 0, 0.4), inset 0 0 15px rgba(0, 255, 0, 0.15);
+            color: #0f0;
+            font-family: inherit;
+            z-index: 130;
+            width: 440px;
+        }
+
+        #settingsOverlay h1 {
+            margin-top: 0;
+            font-size: 26px;
+            letter-spacing: 3px;
+            text-shadow: 0 0 10px #0f0;
+        }
+
+        .setting-row {
+            display: flex;
+            justify-content: space-between;
+            align-items: center;
+            margin: 22px 0;
+            font-size: 16px;
+        }
+
+        .setting-row .mode-btn {
+            padding: 8px 16px;
+            font-size: 14px;
+            border: 2px solid #0f0;
+            background: transparent;
+            color: #0f0;
+        }
+
+        .setting-row .mode-btn.active {
+            background: #0f0;
+            color: #000;
+        }
+
+        .setting-row .mode-btn:disabled {
+            border-color: #444;
+            color: #444;
+            cursor: not-allowed;
+        }
+
+        #settingsOverlay .hint {
+            font-size: 12px;
+            color: #666;
+            margin-top: 18px;
+        }
     </style>
 </head>
 
@@ -152,6 +231,9 @@
         <p id="desc">BIO-CONTAINMENT BREACH DETECTED</p>
         <p style="font-size: 14px; color: #666;">WASD to Move | MOUSE to Look | CLICK to Fire | ESC to Pause</p>
         <button id="startBtn">START SYSTEM</button>
+        <button id="startSettingsBtn"
+            style="display:block; margin: 15px auto 0 auto; background: transparent; border: 2px solid #0f0; color: #0f0; font-size: 15px; padding: 10px 20px;">⚙
+            SETTINGS</button>
     </div>
 
     <div id="transitionOverlay" style="display:none;">
@@ -177,8 +259,24 @@
         <div style="color: #f00;">HP: <span id="hp">100</span>%</div>
     </div>
 
+    <button id="settingsBtn" style="display:none;">⚙ SETTINGS</button>
+
+    <div id="settingsOverlay" style="display:none;">
+        <h1>SYSTEM CONFIG</h1>
+        <div class="setting-row">
+            <span>RENDER MODE:</span>
+            <span>
+                <button id="mode2dBtn" class="mode-btn">2D RAYCAST</button>
+                <button id="mode3dBtn" class="mode-btn">3D</button>
+            </span>
+        </div>
+        <p class="hint">SWITCHES APPLY IMMEDIATELY. GAME STATE IS PRESERVED.</p>
+        <button id="settingsCloseBtn">CLOSE</button>
+    </div>
+
     <canvas id="gameCanvas" width="640" height="480"></canvas>
 
+    <script src="https://cdn.jsdelivr.net/npm/three@0.160.0/build/three.min.js"></script>
     <script>
         const canvas = document.getElementById('gameCanvas');
         const ctx = canvas.getContext('2d');
@@ -235,12 +333,33 @@
         let lastFrameTime = performance.now();
         let frameCount = 0;
 
+        // --- RENDER MODE (2D raycaster | 3D WebGL) ---
+        let RENDER_MODE = '2d';
+        let pitch = 0; // vertical mouse look (3D only)
+        const PITCH_LIMIT = Math.PI * 0.47; // ~85 degrees
+        // 3D world scale: 1 three.js unit = 1 tile (64px). Wall height = 1 unit.
+        const UNIT_PER_TILE = 1;
+        let three = null; // lazy-initialized 3D engine bundle
+        let three_roomLights = []; // room point lights (Phase 3)
+        let lastRooms = []; // room centers from last map generation (for light placement)
+
+        function worldToScene(x, y) {
+            // pixels -> three.js units (1 tile = 64px = UNIT_PER_TILE units)
+            return { x: (x / TILE_SIZE) * UNIT_PER_TILE, z: (y / TILE_SIZE) * UNIT_PER_TILE };
+        }
+
         function getTargetKills() {
             return 10 + (player.floor - 1) * 5;
         }
 
         function togglePause() {
             if (overlay.style.display !== 'none' || player.hp <= 0) return;
+            // ESC closes the settings menu instead of toggling pause
+            const settingsEl = document.getElementById('settingsOverlay');
+            if (settingsEl && settingsEl.style.display !== 'none') {
+                closeSettings();
+                return;
+            }
             if (isPaused) {
                 if (Date.now() - lastPauseTime > 150) {
                     resumeGame();
@@ -250,6 +369,10 @@
             }
         }
 
+        function getActiveCanvas() {
+            return (RENDER_MODE === '3d' && canvas3d) ? canvas3d : canvas;
+        }
+
         function pauseGame() {
             if (isPaused || overlay.style.display !== 'none' || player.hp <= 0) return;
             isPaused = true;
@@ -257,7 +380,7 @@
             mouseIsDown = false;
             const pauseOverlay = document.getElementById('pauseOverlay');
             if (pauseOverlay) pauseOverlay.style.display = 'block';
-            if (document.pointerLockElement === canvas) {
+            if (document.pointerLockElement) {
                 document.exitPointerLock();
             }
             if (audioCtx && audioCtx.state === 'running') {
@@ -274,6 +397,7 @@
             if (audioCtx && audioCtx.state === 'suspended') {
                 audioCtx.resume();
             }
+            // Request lock on the 2D canvas (always present, always clickable)
             canvas.requestPointerLock();
         }
 
@@ -314,6 +438,8 @@
 
             player.x = rooms[0].cx * TILE_SIZE + 32;
             player.y = rooms[0].cy * TILE_SIZE + 32;
+
+            lastRooms = rooms; // store for 3D room light placement
 
             return map;
         }
@@ -429,6 +555,8 @@
             const gain = audioCtx.createGain();
             gain.gain.setValueAtTime(0.45, audioCtx.currentTime);
             gain.gain.exponentialRampToValueAtTime(0.01, audioCtx.currentTime + 0.1);
+            // Gunshot is at the player position — no panning needed, but route
+            // through a spatial node at player pos for consistent distance model
             source.connect(filter);
             filter.connect(gain);
             gain.connect(audioCtx.destination);
@@ -450,7 +578,58 @@
             osc.stop(audioCtx.currentTime + 0.2);
         }
 
-        function playZombieGroan() {
+        // --- PHASE 3: Spatial audio listener sync ---
+        // Updates the WebAudio listener position/orientation from the player state.
+        // Called each frame so groans/gunshots pan correctly relative to the player.
+        function updateAudioListener() {
+            if (!audioCtx) return;
+            const listener = audioCtx.listener;
+            const px = player.x / TILE_SIZE; // normalize to tile units for panner distance model
+            const pz = player.y / TILE_SIZE;
+            // three.js-style: forward is -Z, but WebAudio listener uses forwardX/Y/Z
+            // Player angle 0 = facing +X in game coords = facing right in audio space
+            const fx = Math.cos(player.angle);
+            const fz = Math.sin(player.angle);
+            if (listener.positionX) {
+                listener.positionX.value = px;
+                listener.positionY.value = 0;
+                listener.positionZ.value = pz;
+                listener.forwardX.value = fx;
+                listener.forwardY.value = 0;
+                listener.forwardZ.value = fz;
+                listener.upX.value = 0;
+                listener.upY.value = 1;
+                listener.upZ.value = 0;
+            } else {
+                // Legacy fallback
+                listener.setPosition(px, 0, pz);
+                listener.setOrientation(fx, 0, fz, 0, 1, 0);
+            }
+        }
+
+        // Create a spatialized gain+panner chain for a sound source at world (wx, wy)
+        function createSpatialNode(wx, wy) {
+            if (!audioCtx) return null;
+            const panner = audioCtx.createPanner();
+            panner.panningModel = 'HRTF';
+            panner.distanceModel = 'linear';
+            panner.refDistance = 1;
+            panner.maxDistance = 20;
+            panner.rolloffFactor = 0.8;
+            const sx = wx / TILE_SIZE;
+            const sz = wy / TILE_SIZE;
+            if (panner.positionX) {
+                panner.positionX.value = sx;
+                panner.positionY.value = 0;
+                panner.positionZ.value = sz;
+            } else {
+                panner.setPosition(sx, 0, sz);
+            }
+            panner.connect(audioCtx.destination);
+            return panner;
+        }
+
+        function playZombieGroan(zombieX, zombieY) {
             if (!audioCtx) return;
             const osc = audioCtx.createOscillator();
             const gain = audioCtx.createGain();
@@ -462,9 +641,17 @@
             const filter = audioCtx.createBiquadFilter();
             filter.type = 'lowpass';
             filter.frequency.setValueAtTime(400, audioCtx.currentTime);
+
+            // Spatialize if position provided
+            let output = audioCtx.destination;
+            if (zombieX !== undefined) {
+                const panner = createSpatialNode(zombieX, zombieY);
+                if (panner) output = panner;
+            }
+
             osc.connect(filter);
             filter.connect(gain);
-            gain.connect(audioCtx.destination);
+            gain.connect(output);
             osc.start();
             osc.stop(audioCtx.currentTime + 0.6);
         }
@@ -673,12 +860,23 @@
             }
         });
         window.addEventListener('keyup', e => keys[e.code] = false);
-        canvas.addEventListener('mousedown', () => {
+
+        // Mouse input is bound to the DOCUMENT (not a specific canvas) so it works
+        // identically in 2D and 3D mode, regardless of which canvas is on top.
+        // Pointer lock is requested on whichever canvas the user actually clicked,
+        // and input gating checks "is pointer lock active at all" rather than
+        // matching a specific element (browsers may lock the click-target canvas).
+        document.addEventListener('mousedown', (e) => {
+            // Ignore clicks on UI elements (buttons, settings menu, overlays)
+            if (e.target.closest('button, #settingsOverlay, #overlay, #pauseOverlay, #transitionOverlay')) return;
             if (isPaused) {
                 resumeGame();
                 return;
             }
-            canvas.requestPointerLock();
+            if (overlay.style.display !== 'none') return; // start/death screen showing
+            // Request pointer lock on the element the user actually clicked
+            const lockTarget = (e.target === canvas3d) ? canvas3d : canvas;
+            lockTarget.requestPointerLock();
             mouseIsDown = true;
             const now = Date.now();
             if (now - lastFireTime > FIRE_RATE_COOLDOWN) {
@@ -689,17 +887,27 @@
         window.addEventListener('mouseup', () => {
             mouseIsDown = false;
         });
+        let hadPointerLock = false; // track lock state to avoid pausing on failed lock requests
         document.addEventListener('pointerlockchange', () => {
-            if (document.pointerLockElement !== canvas) {
+            if (document.pointerLockElement) {
+                hadPointerLock = true;
+            } else {
                 mouseIsDown = false;
-                if (overlay.style.display === 'none' && player.hp > 0 && !inTransition && !isPaused) {
+                // Only pause if we HAD pointer lock and just lost it (e.g., user pressed ESC).
+                // Don't pause if the lock request simply failed or was never granted.
+                if (hadPointerLock && overlay.style.display === 'none' && player.hp > 0 && !inTransition && !isPaused) {
                     pauseGame();
                 }
+                hadPointerLock = false;
             }
         });
-        canvas.addEventListener('mousemove', (e) => {
-            if (document.pointerLockElement === canvas) {
+        document.addEventListener('mousemove', (e) => {
+            if (document.pointerLockElement) {
                 player.angle += e.movementX * 0.003;
+                if (RENDER_MODE === '3d') {
+                    pitch -= e.movementY * 0.003;
+                    pitch = Math.max(-PITCH_LIMIT, Math.min(PITCH_LIMIT, pitch));
+                }
             }
         });
 
@@ -848,6 +1056,7 @@
             MAP = generateProceduralMap();
             lastPlayerGridX = -1;
             lastPlayerGridY = -1;
+            if (RENDER_MODE === '3d') buildWorldMeshes();
             zombies = [];
             pickups = [];
 
@@ -891,9 +1100,10 @@
         function update(dt) {
             if (inTransition || isPaused) return;
             updateDijkstraMap();
+            updateAudioListener(); // Phase 3: keep spatial audio listener in sync
 
             // Auto/rapid fire when holding mouse click
-            if (mouseIsDown && document.pointerLockElement === canvas) {
+            if (mouseIsDown && document.pointerLockElement) {
                 const now = Date.now();
                 if (now - lastFireTime > FIRE_RATE_COOLDOWN) {
                     shoot();
@@ -1056,7 +1266,7 @@
                 }
 
                 if (dist < 150 && Date.now() - z.lastGroan > 2500) {
-                    playZombieGroan();
+                    playZombieGroan(z.x, z.y); // spatialized groan from zombie position
                     z.lastGroan = Date.now();
                 }
 
@@ -1279,6 +1489,19 @@
                 ctx.fill();
             }
 
+            // --- PHASE 3: 3D muzzle flash light ---
+            if (three && muzzleFlash > 0) {
+                if (!three.muzzleLight) {
+                    three.muzzleLight = new THREE.PointLight(0x00ff44, 0, 8, 2);
+                    three.scene.add(three.muzzleLight);
+                }
+                const mp = worldToScene(player.x, player.y);
+                three.muzzleLight.position.set(mp.x, 0.5, mp.z);
+                three.muzzleLight.intensity = 3 + Math.random() * 2;
+            } else if (three && three.muzzleLight) {
+                three.muzzleLight.intensity = 0;
+            }
+
             if (hitFlash > 0) {
                 ctx.fillStyle = `rgba(255, 0, 0, ${hitFlash / 50})`;
                 ctx.fillRect(0, 0, canvas.width, canvas.height);
@@ -1293,6 +1516,469 @@
             ctx.lineTo(canvas.width / 2, canvas.height / 2 + 10);
             ctx.stroke();
         }
+
+        // ============================================================
+        // --- 3D RENDERER (Three.js) — Phase 1: static world only ---
+        // ============================================================
+        function initThree() {
+            if (three) return three;
+            if (typeof THREE === 'undefined') {
+                console.error('Three.js failed to load — 3D mode unavailable.');
+                return null;
+            }
+
+            const scene = new THREE.Scene();
+            scene.background = new THREE.Color(0x050505);
+            scene.fog = new THREE.FogExp2(0x050505, 0.08);
+
+            const camera = new THREE.PerspectiveCamera(75, canvas.width / canvas.height, 0.05, 100);
+            camera.rotation.order = 'YXZ';
+
+            const renderer = new THREE.WebGLRenderer({
+                canvas: getCanvas3D(),
+                antialias: true,
+                powerPreference: 'high-performance',
+                stencil: false,
+                depth: true
+            });
+            renderer.setPixelRatio(Math.min(window.devicePixelRatio, 2));
+            renderer.setSize(canvas.width, canvas.height, false);
+            renderer.outputColorSpace = THREE.SRGBColorSpace;
+            renderer.toneMapping = THREE.ACESFilmicToneMapping;
+            renderer.toneMappingExposure = 1.0;
+
+            // --- PHASE 3 LIGHTING RIG ---
+            // Very dim ambient (near-black with green tint) — rooms get their own lights
+            scene.add(new THREE.AmbientLight(0x112211, 0.6));
+
+            // Player flashlight: subtle spotlight attached to camera
+            const flashlight = new THREE.SpotLight(0xccffcc, 1.8, 18, Math.PI / 5, 0.4, 1.5);
+            flashlight.position.set(0, 0, 0);
+            camera.add(flashlight);
+            // Spotlight target must be in the scene and in front of the camera
+            const flashTarget = new THREE.Object3D();
+            flashTarget.position.set(0, 0, -1);
+            camera.add(flashTarget);
+            flashlight.target = flashTarget;
+            scene.add(camera); // camera must be in scene for child lights to work
+
+            // Room lights: one point light per generated room (cyan/warm mix)
+            // Stored so buildWorldMeshes can position them
+            three_roomLights = [];
+
+            // Shared materials
+            const wallMat = new THREE.MeshStandardMaterial({ color: 0x3a6a3a, flatShading: true, roughness: 0.9 });
+            const trimMat = new THREE.MeshBasicMaterial({ color: 0x00ff44 }); // emissive-look neon trim
+            const floorMat = new THREE.MeshStandardMaterial({ color: 0x1c2e1c, flatShading: true, roughness: 1 });
+            const ceilMat = new THREE.MeshStandardMaterial({ color: 0x121e12, flatShading: true, roughness: 1 });
+
+            three = { scene, camera, renderer, wallMat, trimMat, floorMat, ceilMat, worldGroup: null, entityGroup: null };
+            buildEntityPools();
+            buildGunModel();
+            return three;
+        }
+
+        // --- PHASE 4: Low-poly gun model attached to camera ---
+        function buildGunModel() {
+            const t = three;
+            const gunGroup = new THREE.Group();
+
+            const gunMat = new THREE.MeshStandardMaterial({ color: 0x1a1a1a, flatShading: true, roughness: 0.8 });
+            const gunAccent = new THREE.MeshStandardMaterial({ color: 0x2d2d2d, flatShading: true, roughness: 0.7 });
+            const neonMat = new THREE.MeshBasicMaterial({ color: 0x00ff44 });
+
+            // Main body
+            const body = new THREE.Mesh(new THREE.BoxGeometry(0.06, 0.06, 0.22), gunMat);
+            body.position.set(0, 0, -0.11);
+            gunGroup.add(body);
+
+            // Barrel
+            const barrel = new THREE.Mesh(new THREE.BoxGeometry(0.035, 0.035, 0.14), gunAccent);
+            barrel.position.set(0, 0.015, -0.28);
+            gunGroup.add(barrel);
+
+            // Grip
+            const grip = new THREE.Mesh(new THREE.BoxGeometry(0.04, 0.1, 0.05), gunMat);
+            grip.position.set(0, -0.07, 0.02);
+            grip.rotation.x = 0.3;
+            gunGroup.add(grip);
+
+            // Neon accent strips (match 2D gun sprite)
+            const stripL = new THREE.Mesh(new THREE.BoxGeometry(0.004, 0.004, 0.2), neonMat);
+            stripL.position.set(-0.028, 0.028, -0.11);
+            gunGroup.add(stripL);
+            const stripR = new THREE.Mesh(new THREE.BoxGeometry(0.004, 0.004, 0.2), neonMat);
+            stripR.position.set(0.028, 0.028, -0.11);
+            gunGroup.add(stripR);
+
+            // Muzzle tip glow
+            const muzzleTip = new THREE.Mesh(new THREE.BoxGeometry(0.02, 0.02, 0.01), neonMat);
+            muzzleTip.position.set(0, 0.015, -0.35);
+            gunGroup.add(muzzleTip);
+
+            // Position: bottom-right of view, like the 2D sprite
+            gunGroup.position.set(0.12, -0.12, -0.3);
+            gunGroup.rotation.set(0, 0, 0);
+
+            t.camera.add(gunGroup);
+            t.gunGroup = gunGroup;
+            t.gunRecoil = 0; // recoil animation state
+        }
+
+        // ============================================================
+        // --- PHASE 2: ENTITY MODELS (low-poly primitives, pooled) ---
+        // ============================================================
+        const ZOMBIE_POOL_SIZE = 24;
+        const PICKUP_POOL_SIZE = 16;
+        let entityMats = null;
+
+        function buildEntityPools() {
+            const t = three;
+
+            // Shared materials for entities
+            entityMats = {
+                zombieBody: new THREE.MeshStandardMaterial({ color: 0x3a3f3a, flatShading: true, roughness: 0.95 }),
+                zombieHead: new THREE.MeshStandardMaterial({ color: 0x4a524a, flatShading: true, roughness: 0.9 }),
+                zombieEye: new THREE.MeshBasicMaterial({ color: 0x00ff44 }), // glowing eyes
+                health: new THREE.MeshBasicMaterial({ color: 0xff00ff }),
+                healthCross: new THREE.MeshBasicMaterial({ color: 0xffffff }),
+                ammo: new THREE.MeshBasicMaterial({ color: 0xffff00 })
+            };
+
+            // --- Zombie prototype: body + head + 2 glowing eyes ---
+            const zombieProto = new THREE.Group();
+            const body = new THREE.Mesh(new THREE.BoxGeometry(0.35, 0.5, 0.25), entityMats.zombieBody);
+            body.position.y = 0.25;
+            const head = new THREE.Mesh(new THREE.BoxGeometry(0.22, 0.22, 0.22), entityMats.zombieHead);
+            head.position.y = 0.62;
+            const eyeGeo = new THREE.BoxGeometry(0.045, 0.045, 0.02);
+            const eyeL = new THREE.Mesh(eyeGeo, entityMats.zombieEye);
+            eyeL.position.set(-0.055, 0.64, 0.115);
+            const eyeR = new THREE.Mesh(eyeGeo, entityMats.zombieEye);
+            eyeR.position.set(0.055, 0.64, 0.115);
+            zombieProto.add(body, head, eyeL, eyeR);
+
+            // --- Pickup prototypes ---
+            const healthProto = new THREE.Group();
+            const hBoxV = new THREE.Mesh(new THREE.BoxGeometry(0.08, 0.28, 0.08), entityMats.health);
+            const hBoxH = new THREE.Mesh(new THREE.BoxGeometry(0.28, 0.08, 0.08), entityMats.health);
+            hBoxV.position.y = 0.25; hBoxH.position.y = 0.25;
+            healthProto.add(hBoxV, hBoxH);
+
+            const ammoProto = new THREE.Group();
+            const aBox = new THREE.Mesh(new THREE.BoxGeometry(0.2, 0.16, 0.14), entityMats.ammo);
+            aBox.position.y = 0.22;
+            ammoProto.add(aBox);
+
+            // --- Pools ---
+            t.entityGroup = new THREE.Group();
+            t.zombiePool = [];
+            t.pickupPools = { health: [], ammo: [] };
+            for (let i = 0; i < ZOMBIE_POOL_SIZE; i++) {
+                const z = zombieProto.clone();
+                z.visible = false;
+                z.frustumCulled = true;
+                t.entityGroup.add(z);
+                t.zombiePool.push(z);
+            }
+            for (let i = 0; i < PICKUP_POOL_SIZE; i++) {
+                const hp = healthProto.clone();
+                hp.visible = false;
+                hp.frustumCulled = true;
+                t.entityGroup.add(hp);
+                t.pickupPools.health.push(hp);
+                const am = ammoProto.clone();
+                am.visible = false;
+                am.frustumCulled = true;
+                t.entityGroup.add(am);
+                t.pickupPools.ammo.push(am);
+            }
+            t.scene.add(t.entityGroup);
+        }
+
+        // Sync pooled meshes to game state each frame (3D mode only)
+        function syncEntities() {
+            const t = three;
+            if (!t || !t.entityGroup) return;
+
+            let zi = 0, hi = 0, ai = 0;
+            const now = performance.now() * 0.001;
+
+            for (const z of zombies) {
+                if (!z.alive || zi >= t.zombiePool.length) continue;
+                const mesh = t.zombiePool[zi++];
+                const p = worldToScene(z.x, z.y);
+                // Organic bob/sway driven by the zombie's own wobble phase
+                const bob = Math.sin(now * 6 + z.x * 0.05 + z.y * 0.05) * 0.03;
+                mesh.position.set(p.x, bob, p.z);
+                // Face the player
+                mesh.rotation.y = -Math.atan2(player.y - z.y, player.x - z.x) + Math.PI / 2;
+                mesh.rotation.z = Math.sin(now * 5 + z.x * 0.1) * 0.08; // stagger
+                mesh.visible = true;
+            }
+            // Hide unused pool entries
+            for (; zi < t.zombiePool.length; zi++) t.zombiePool[zi].visible = false;
+
+            for (const p of pickups) {
+                const pool = p.type === 'health' ? t.pickupPools.health : t.pickupPools.ammo;
+                const idx = p.type === 'health' ? hi : ai;
+                if (p.type === 'health') hi++; else ai++;
+                if (idx >= pool.length) continue;
+                const mesh = pool[idx];
+                const w = worldToScene(p.x, p.y);
+                // Hover + spin so items read as collectibles
+                mesh.position.set(w.x, 0.15 + Math.sin(now * 3 + p.x * 0.1) * 0.05, w.z);
+                mesh.rotation.y = now * 2 + p.y * 0.1;
+                mesh.visible = true;
+            }
+            for (; hi < t.pickupPools.health.length; hi++) t.pickupPools.health[hi].visible = false;
+            for (; ai < t.pickupPools.ammo.length; ai++) t.pickupPools.ammo[ai].visible = false;
+        }
+
+        function buildWorldMeshes() {
+            const t = initThree();
+            if (!t) return;
+
+            // Dispose previous floor geometry and materials to prevent memory leaks
+            if (t.worldGroup) {
+                t.worldGroup.traverse(obj => {
+                    if (obj.geometry) obj.geometry.dispose();
+                    // Dispose instanced mesh materials if they exist
+                    if (obj.material && obj.material.dispose) obj.material.dispose();
+                });
+                t.scene.remove(t.worldGroup);
+            }
+
+            const group = new THREE.Group();
+            const TILE = UNIT_PER_TILE; // world size of one tile
+            const wallGeo = new THREE.BoxGeometry(TILE, 1, TILE);
+            const trimGeo = new THREE.BoxGeometry(TILE, 0.04, TILE);
+
+            // Count walls first for merged floor/ceiling sizing
+            let wallCount = 0;
+            for (let y = 0; y < MAP_H; y++)
+                for (let x = 0; x < MAP_W; x++)
+                    if (MAP[y][x] === 1) wallCount++;
+
+            // Instanced walls (1 draw call) + instanced neon trim strips
+            // Enable frustum culling for performance (Three.js default, but explicit)
+            const wallMesh = new THREE.InstancedMesh(wallGeo, t.wallMat, wallCount);
+            wallMesh.frustumCulled = true;
+            const trimMesh = new THREE.InstancedMesh(trimGeo, t.trimMat, wallCount * 2);
+            trimMesh.frustumCulled = true;
+            const m = new THREE.Matrix4();
+            let wi = 0, ti = 0;
+
+            for (let y = 0; y < MAP_H; y++) {
+                for (let x = 0; x < MAP_W; x++) {
+                    if (MAP[y][x] !== 1) continue;
+                    const wx = (x + 0.5) * TILE;
+                    const wz = (y + 0.5) * TILE;
+                    m.makeTranslation(wx, 0.5, wz);
+                    wallMesh.setMatrixAt(wi++, m);
+                    // Top + bottom neon trim
+                    m.makeTranslation(wx, 0.98, wz);
+                    trimMesh.setMatrixAt(ti++, m);
+                    m.makeTranslation(wx, 0.02, wz);
+                    trimMesh.setMatrixAt(ti++, m);
+                }
+            }
+            wallMesh.instanceMatrix.needsUpdate = true;
+            trimMesh.instanceMatrix.needsUpdate = true;
+            group.add(wallMesh, trimMesh);
+
+            // Floor & ceiling planes (world size in units = tiles * TILE)
+            const worldW = MAP_W * TILE;
+            const worldH = MAP_H * TILE;
+            const floor = new THREE.Mesh(new THREE.PlaneGeometry(worldW, worldH), t.floorMat);
+            floor.rotation.x = -Math.PI / 2;
+            floor.position.set(worldW / 2, 0, worldH / 2);
+            floor.frustumCulled = true;
+            const ceil = new THREE.Mesh(new THREE.PlaneGeometry(worldW, worldH), t.ceilMat);
+            ceil.rotation.x = Math.PI / 2;
+            ceil.position.set(worldW / 2, 1, worldH / 2);
+            ceil.frustumCulled = true;
+            group.add(floor, ceil);
+
+            t.scene.add(group);
+            t.worldGroup = group;
+
+            // --- PHASE 3: Place room lights at room centers ---
+            // Remove old room lights
+            for (const l of three_roomLights) t.scene.remove(l);
+            three_roomLights = [];
+
+            for (const room of lastRooms) {
+                const wx = (room.cx + 0.5) * TILE;
+                const wz = (room.cy + 0.5) * TILE;
+                // Alternate cyan and warm-green tints for variety
+                const color = three_roomLights.length % 2 === 0 ? 0x00ccff : 0x44ff88;
+                const light = new THREE.PointLight(color, 2.5, 12, 1.8);
+                light.position.set(wx, 0.85, wz);
+                t.scene.add(light);
+                three_roomLights.push(light);
+            }
+        }
+
+        function syncCamera() {
+            const t = three;
+            if (!t) return;
+            const p = worldToScene(player.x, player.y);
+            t.camera.position.set(p.x, 0.5, p.z);
+            // Game angle 0 = facing +X (scene +X). Three.js camera default forward = -Z.
+            // To face scene +X at angle 0, we need rotation.y = -PI/2.
+            // General formula: rotation.y = -player.angle - PI/2
+            t.camera.rotation.y = -player.angle - Math.PI / 2;
+            t.camera.rotation.x = pitch;
+        }
+
+        function render3D() {
+            if (!three) return;
+            syncCamera();
+            syncEntities();
+
+            // --- PHASE 3: 3D muzzle flash light ---
+            if (muzzleFlash > 0) {
+                if (!three.muzzleLight) {
+                    three.muzzleLight = new THREE.PointLight(0x00ff44, 0, 8, 2);
+                    three.scene.add(three.muzzleLight);
+                }
+                const mp = worldToScene(player.x, player.y);
+                three.muzzleLight.position.set(mp.x, 0.5, mp.z);
+                three.muzzleLight.intensity = 3 + Math.random() * 2;
+            } else if (three.muzzleLight) {
+                three.muzzleLight.intensity = 0;
+            }
+
+            // --- PHASE 4: Gun recoil animation ---
+            if (three.gunGroup) {
+                if (muzzleFlash > 0) {
+                    // Kick: push gun back and rotate up
+                    three.gunRecoil = Math.min(three.gunRecoil + 0.3, 1);
+                } else {
+                    // Lerp back to rest position
+                    three.gunRecoil *= 0.85;
+                    if (three.gunRecoil < 0.01) three.gunRecoil = 0;
+                }
+                three.gunGroup.position.z = -0.3 + three.gunRecoil * 0.06;
+                three.gunGroup.rotation.x = three.gunRecoil * 0.15;
+            }
+
+            three.renderer.render(three.scene, three.camera);
+        }
+
+        function setRenderMode(mode) {
+            if (mode === RENDER_MODE) return;
+            if (mode === '3d') {
+                if (!initThree()) return; // CDN failed — stay in 2D
+                // Only build world geometry once a map exists (i.e. game has started)
+                if (MAP && MAP.length) buildWorldMeshes();
+            }
+            RENDER_MODE = mode;
+            pitch = 0;
+            // Show/hide the 3D overlay wrapper and keep it aligned with the 2D canvas
+            if (canvas3dWrapper) {
+                canvas3dWrapper.style.display = (mode === '3d') ? 'block' : 'none';
+                if (mode === '3d') syncCanvas3DPosition();
+            }
+            updateSettingsUI();
+        }
+
+        // A canvas can only bind ONE context type. Once WebGL takes the canvas,
+        // the 2D raycaster can never draw on it again — so 3D mode renders into a
+        // separate canvas stacked on top, and the original canvas stays 2D forever.
+        // The 3D canvas is placed INSIDE a wrapper that exactly overlays the 2D
+        // canvas's on-screen (CSS-scaled) box, so both always align and fit the monitor.
+        let canvas3d = null;
+        let canvas3dWrapper = null;
+
+        function getCanvas3D() {
+            if (canvas3d) return canvas3d;
+            canvas3dWrapper = document.createElement('div');
+            canvas3dWrapper.id = 'canvas3dWrapper';
+            canvas3dWrapper.style.position = 'fixed';
+            canvas3dWrapper.style.pointerEvents = 'none';
+            canvas3dWrapper.style.display = 'none';
+            canvas3dWrapper.style.zIndex = '5';
+
+            canvas3d = document.createElement('canvas');
+            canvas3d.id = 'gameCanvas3D';
+            canvas3d.width = canvas.width;
+            canvas3d.height = canvas.height;
+            canvas3d.style.width = '100%';
+            canvas3d.style.height = '100%';
+            canvas3d.style.display = 'block';
+            canvas3d.style.border = 'none'; // wrapper already matches the content box
+            canvas3dWrapper.appendChild(canvas3d);
+            document.body.appendChild(canvas3dWrapper);
+            syncCanvas3DPosition();
+            return canvas3d;
+        }
+
+        // Align the fixed-position 3D wrapper with the 2D canvas's rendered CONTENT box
+        // (getBoundingClientRect includes the 4px border; the wrapper must match the
+        // inner content area so the images line up pixel-perfect)
+        function syncCanvas3DPosition() {
+            if (!canvas3dWrapper) return;
+            const border = 4; // must match the canvas CSS border width
+            const r = canvas.getBoundingClientRect();
+            canvas3dWrapper.style.left = (r.left + border) + 'px';
+            canvas3dWrapper.style.top = (r.top + border) + 'px';
+            canvas3dWrapper.style.width = (r.width - border * 2) + 'px';
+            canvas3dWrapper.style.height = (r.height - border * 2) + 'px';
+        }
+        window.addEventListener('resize', () => {
+            syncCanvas3DPosition();
+            // Update camera aspect to match the DISPLAY aspect ratio (CSS-scaled size)
+            // so the FOV looks correct regardless of window shape.
+            // Internal rendering resolution stays fixed at 640x480 for consistency.
+            if (three) {
+                const rect = canvas.getBoundingClientRect();
+                const displayAspect = rect.width / rect.height;
+                three.camera.aspect = displayAspect;
+                three.camera.updateProjectionMatrix();
+            }
+        });
+        window.addEventListener('scroll', syncCanvas3DPosition);
+
+        function updateSettingsUI() {
+            const b2 = document.getElementById('mode2dBtn');
+            const b3 = document.getElementById('mode3dBtn');
+            if (!b2 || !b3) return;
+            b2.classList.toggle('active', RENDER_MODE === '2d');
+            b3.classList.toggle('active', RENDER_MODE === '3d');
+            const threeAvailable = typeof THREE !== 'undefined';
+            b3.disabled = !threeAvailable;
+            b3.title = threeAvailable ? '' : 'Three.js failed to load (offline?)';
+        }
+
+        let settingsReturnTo = 'game'; // 'game' | 'menu' — where CLOSE returns to
+
+        function openSettings(from) {
+            settingsReturnTo = from || 'game';
+            if (settingsReturnTo === 'game') {
+                pauseGame();
+                const pauseEl = document.getElementById('pauseOverlay');
+                if (pauseEl) pauseEl.style.display = 'none'; // settings replaces pause screen
+            }
+            document.getElementById('settingsOverlay').style.display = 'block';
+            updateSettingsUI();
+        }
+
+        function closeSettings() {
+            document.getElementById('settingsOverlay').style.display = 'none';
+            if (settingsReturnTo === 'menu') {
+                document.getElementById('overlay').style.display = 'block';
+            } else {
+                resumeGame();
+            }
+        }
+
+        document.getElementById('settingsBtn').addEventListener('click', () => openSettings('game'));
+        document.getElementById('startSettingsBtn').addEventListener('click', () => openSettings('menu'));
+        document.getElementById('settingsCloseBtn').addEventListener('click', closeSettings);
+        document.getElementById('mode2dBtn').addEventListener('click', () => setRenderMode('2d'));
+        document.getElementById('mode3dBtn').addEventListener('click', () => setRenderMode('3d'));
 
         function loop() {
             if (player.hp > 0) {
@@ -1316,7 +2002,11 @@
                 }
 
                 update(dt);
-                draw();
+                if (RENDER_MODE === '3d') {
+                    render3D();
+                } else {
+                    draw();
+                }
                 requestAnimationFrame(loop);
             }
         }
@@ -1364,6 +2054,8 @@
             hitFlash = 0;
 
             MAP = generateProceduralMap();
+            pitch = 0;
+            if (RENDER_MODE === '3d') buildWorldMeshes();
 
             hpEl.innerText = player.hp;
             ammoEl.innerText = player.ammo;
@@ -1375,6 +2067,7 @@
             for (let i = 0; i < 3; i++) spawnPickup();
             overlay.style.display = 'none';
             ui.style.display = 'flex';
+            document.getElementById('settingsBtn').style.display = 'block';
             requestAnimationFrame(loop);
         }
     </script>
